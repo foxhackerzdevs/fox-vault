@@ -31,7 +31,7 @@ No complex configurations. No cloud sync. Just secure, local encryption.
 * **Tamper Evident:** AEAD prevents silent corruption
 * **Memory Safe:** Best-effort zeroing of sensitive data
 * **Zero Config:** Single static binary
-* **Safe Defaults:** Refuses to overwrite files
+* **Safe Defaults:** Never overwrites an existing file. The output is created exclusively, so even a file or symlink that appears while you are typing the password is left alone
 * **Flexible Decryption:** Safe (`unlock`) and destructive (`burn`) modes
 
 ---
@@ -47,7 +47,7 @@ No complex configurations. No cloud sync. Just secure, local encryption.
 ### Verify Checksums
 
 ```bash
-sha256sum -c fox-v1.0.1-linux-amd64.sha256
+sha256sum -c fox-v1.0.2-linux-amd64.sha256
 ```
 
 ---
@@ -84,6 +84,8 @@ Creates:
 secret.txt.fox
 ```
 
+⚠️ The original `secret.txt` is **not** deleted. Check that the vault decrypts, then remove the original yourself.
+
 ---
 
 ### 🔓 Decrypt (safe)
@@ -112,8 +114,9 @@ Recommended:
 
 * Decrypts file
 * Prints content
-* Prompts before deletion
+* Prompts before deletion, but only if the content was written successfully. If writing fails (for example the disk is full), the encrypted file is **left untouched** and the command fails
 * Deletes encrypted file after confirmation
+* Refuses symbolic links: pass the real file
 
 ⚠️ **This operation is destructive**
 
@@ -148,7 +151,7 @@ Recommended:
 [1-byte Version][16-byte Salt][24-byte Nonce][Ciphertext]
 ```
 
-* **Password Input:** Secure terminal input
+* **Password Input:** Secure terminal input only. Passwords cannot be piped in, so `fox` cannot be scripted unattended
 * **File Permissions:** `0600`
 
 ---
@@ -157,7 +160,7 @@ Recommended:
 
 * Not for plausible deniability
 * Not for hiding filenames
-* Not for very large files (RAM-bound, recommended <1GB)
+* Not for very large files: the whole file is held in memory, so it needs about **2× the file size plus 256 MB** of RAM (a 1 GB file needs about 2.3 GB)
 * Not a password manager
 * No password recovery — lost password = lost data
 
@@ -168,6 +171,16 @@ Recommended:
 The `burn` mode uses overwrite + delete.
 
 ❗ On SSDs and modern filesystems, secure deletion is **not guaranteed**.
+
+---
+
+## 🧪 Testing
+
+```bash
+go test ./...
+```
+
+The tests cover a known-answer vault written by v1.0.1 (so the file format cannot change unnoticed), every byte of a vault being authenticated, never overwriting or following a file or symlink at the output name (including one that appears while the password is typed), a failed write never destroying a vault in `burn`, and the exit codes. A few tests need `/dev/full`, symlinks or hard links and skip themselves where those are not available.
 
 ---
 

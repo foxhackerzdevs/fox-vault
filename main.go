@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"flag"
@@ -25,8 +26,8 @@ const (
 )
 
 var (
-	// version is set via ldflags in GitHub Actions, but 1.0.1 is the fallback
-	version = "1.0.1"
+	// version is set via ldflags in GitHub Actions, but 1.0.2 is the fallback
+	version = "1.0.2"
 
 	ErrInvalidFile   = errors.New("invalid or corrupted file")
 	ErrWrongPassword = errors.New("decryption failed: wrong password or corrupted file")
@@ -41,11 +42,39 @@ const (
 	ExitDecrypt = 3
 )
 
+// The KDF cost is part of the file format and never changes between releases. It is a variable
+// only so that tests can lower it; nothing else assigns to it.
+var kdf = struct {
+	time, memory uint32
+	threads      uint8
+}{argonTime, argonMemory, argonThreads}
+
+// Replaceable in tests.
+var (
+	readPassword           = readPasswordFromTerminal
+	readFile               = os.ReadFile
+	deliver                = writeOutput
+	stdin        io.Reader = os.Stdin
+	stdout                 = os.Stdout
+	stderr       io.Writer = os.Stderr
+)
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
 // shred overwrites the file with random data before deleting it
 func shred(filename string) error {
-	info, err := os.Stat(filename)
+	// Lstat, not Stat: overwriting through a symlink would destroy the link's target and leave
+	// it behind, while only the link itself was removed.
+	info, err := os.Lstat(filename)
 	if err != nil {
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to burn %s: not a regular file", filename)
 	}
 
 	f, err := os.OpenFile(filename, os.O_WRONLY, 0)
@@ -54,18 +83,25 @@ func shred(filename string) error {
 	}
 	defer f.Close()
 
+	size := info.Size()
+	buff := make([]byte, 4096)
 	for pass := 0; pass < 3; pass++ {
-		if _, err := f.Seek(0, 0); err != nil {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		buff := make([]byte, 4096)
-		for i := int64(0); i < info.Size(); i += 4096 {
-			if _, err := io.ReadFull(rand.Reader, buff); err != nil {
+		// Overwrite exactly the file's length: whole 4096-byte blocks would extend it.
+		for written := int64(0); written < size; {
+			n := int64(len(buff))
+			if remaining := size - written; remaining < n {
+				n = remaining
+			}
+			if _, err := io.ReadFull(rand.Reader, buff[:n]); err != nil {
 				return err
 			}
-			if _, err := f.Write(buff); err != nil {
+			if _, err := f.Write(buff[:n]); err != nil {
 				return err
 			}
+			written += n
 		}
 		f.Sync()
 	}
@@ -74,18 +110,18 @@ func shred(filename string) error {
 }
 
 func deriveKey(password []byte, salt []byte) []byte {
-	defer func() {
-		for i := range password {
-			password[i] = 0
-		}
-	}()
-	return argon2.IDKey(password, salt, argonTime, argonMemory, argonThreads, keyLen)
+	defer zero(password)
+	return argon2.IDKey(password, salt, kdf.time, kdf.memory, kdf.threads, keyLen)
 }
 
-func readPassword(prompt string) ([]byte, error) {
-	fmt.Fprint(os.Stderr, prompt)
-	pass, err := term.ReadPassword(int(syscall.Stdin))
-	fmt.Fprintln(os.Stderr)
+func readPasswordFromTerminal(prompt string) ([]byte, error) {
+	fd := int(syscall.Stdin)
+	if !term.IsTerminal(fd) {
+		return nil, fmt.Errorf("failed to read password: passwords are read from a terminal and stdin is not one")
+	}
+	fmt.Fprint(stderr, prompt)
+	pass, err := term.ReadPassword(fd)
+	fmt.Fprintln(stderr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read password: %w", err)
 	}
@@ -95,14 +131,28 @@ func readPassword(prompt string) ([]byte, error) {
 	return pass, nil
 }
 
+// writeOutput writes the decrypted data and reports every way that can fail. When stdout is a
+// regular file it is also flushed to disk, because a full disk often only shows up at that point.
+func writeOutput(w *os.File, data []byte) error {
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+	if info, err := w.Stat(); err == nil && info.Mode().IsRegular() {
+		return w.Sync()
+	}
+	return nil
+}
+
 func encrypt(filename string) error {
-	data, err := os.ReadFile(filename)
+	data, err := readFile(filename)
 	if err != nil {
 		return fmt.Errorf("read source failed: %w", err)
 	}
+	defer zero(data)
 
 	outName := filename + fileExt
-	if _, err := os.Stat(outName); err == nil {
+	// Early, friendly check (Lstat also sees dangling symlinks). The real guarantee is O_EXCL below.
+	if _, err := os.Lstat(outName); err == nil {
 		return fmt.Errorf("output file %s already exists", outName)
 	}
 
@@ -112,23 +162,24 @@ func encrypt(filename string) error {
 	}
 	confirm, err := readPassword("Confirm password: ")
 	if err != nil {
+		zero(password)
 		return err
 	}
-	if string(password) != string(confirm) {
+	match := bytes.Equal(password, confirm)
+	zero(confirm)
+	if !match {
+		zero(password)
 		return errors.New("passwords do not match")
 	}
 
 	salt := make([]byte, saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		zero(password)
 		return fmt.Errorf("salt generation failed: %w", err)
 	}
 
 	key := deriveKey(password, salt)
-	defer func() {
-		for i := range key {
-			key[i] = 0
-		}
-	}()
+	defer zero(key)
 
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
@@ -147,11 +198,28 @@ func encrypt(filename string) error {
 
 	encrypted := aead.Seal(output, nonce, data, nil)
 
-	if err := os.WriteFile(outName, encrypted, 0600); err != nil {
+	// O_EXCL: fail if the name exists at all, including as a symlink, so that nothing created
+	// while the user was typing the password can be overwritten or followed.
+	out, err := os.OpenFile(outName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("output file %s already exists", outName)
+		}
+		return fmt.Errorf("write failed: %w", err)
+	}
+	_, err = out.Write(encrypted)
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(outName) // we created it a moment ago; do not leave a truncated vault behind
 		return fmt.Errorf("write failed: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "✔ Encrypted: %s\n", outName)
+	fmt.Fprintf(stderr, "✔ Encrypted: %s\n", outName)
 	return nil
 }
 
@@ -160,7 +228,18 @@ func decrypt(filename string, burn bool) error {
 		return fmt.Errorf("%w: not a .fox file", ErrInvalidArgs)
 	}
 
-	raw, err := os.ReadFile(filename)
+	if burn {
+		// Decide before anything is printed: burning a link would destroy what it points at.
+		info, err := os.Lstat(filename)
+		if err != nil {
+			return fmt.Errorf("read failed: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: burn needs a regular file, not a link or device", ErrInvalidArgs)
+		}
+	}
+
+	raw, err := readFile(filename)
 	if err != nil {
 		return fmt.Errorf("read failed: %w", err)
 	}
@@ -183,11 +262,7 @@ func decrypt(filename string, burn bool) error {
 	}
 
 	key := deriveKey(password, salt)
-	defer func() {
-		for i := range key {
-			key[i] = 0
-		}
-	}()
+	defer zero(key)
 
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
@@ -198,42 +273,49 @@ func decrypt(filename string, burn bool) error {
 	if err != nil {
 		return ErrWrongPassword
 	}
-	defer func() {
-		for i := range plaintext {
-			plaintext[i] = 0
-		}
-	}()
+	defer zero(plaintext)
 
-	os.Stdout.Write(plaintext)
+	// A failed write must be an error. For burn it is also the signal NOT to destroy the only
+	// encrypted copy of data that never arrived.
+	if err := deliver(stdout, plaintext); err != nil {
+		return fmt.Errorf("writing the decrypted data failed (the encrypted file was left untouched): %w", err)
+	}
 
 	if burn {
-		fmt.Fprint(os.Stderr, "\n🔥 Delete encrypted file after decrypt? (y/N): ")
+		fmt.Fprint(stderr, "\n🔥 Delete encrypted file after decrypt? (y/N): ")
 		var confirm string
-		fmt.Scanln(&confirm)
+		fmt.Fscanln(stdin, &confirm)
 		if confirm != "y" && confirm != "Y" {
 			return errors.New("burn cancelled")
 		}
 
-		fmt.Fprintln(os.Stderr, "🔥 Burning file...")
+		fmt.Fprintln(stderr, "🔥 Burning file...")
 		return shred(filename)
 	}
 
 	return nil
 }
 
-func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "-v" || os.Args[1] == "--version") {
-		fmt.Printf("fox-vault %s\n", version)
-		os.Exit(ExitSuccess)
+func run(args []string) int {
+	if len(args) > 0 && (args[0] == "-v" || args[0] == "--version") {
+		fmt.Fprintf(stdout, "fox-vault %s\n", version)
+		return ExitSuccess
 	}
 
-	mode := flag.String("m", "", "Mode: lock, unlock, or burn")
-	file := flag.String("f", "", "Target file")
-	flag.Parse()
+	fs := flag.NewFlagSet("fox", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	mode := fs.String("m", "", "Mode: lock, unlock, or burn")
+	file := fs.String("f", "", "Target file")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitSuccess
+		}
+		return ExitUsage
+	}
 
 	if *file == "" || *mode == "" {
-		fmt.Fprintln(os.Stderr, "Usage: fox -m [lock|unlock|burn] -f <filename>")
-		os.Exit(ExitUsage)
+		fmt.Fprintln(stderr, "Usage: fox -m [lock|unlock|burn] -f <filename>")
+		return ExitUsage
 	}
 
 	var err error
@@ -245,20 +327,24 @@ func main() {
 	case "burn":
 		err = decrypt(*file, true)
 	default:
-		fmt.Fprintln(os.Stderr, "Invalid mode. Use -m lock, unlock, or burn")
-		os.Exit(ExitUsage)
+		fmt.Fprintln(stderr, "Invalid mode. Use -m lock, unlock, or burn")
+		return ExitUsage
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "✘ Error: %v\n", err)
+		fmt.Fprintf(stderr, "✘ Error: %v\n", err)
 		switch {
 		case errors.Is(err, ErrWrongPassword):
-			os.Exit(ExitDecrypt)
+			return ExitDecrypt
 		case errors.Is(err, ErrInvalidArgs):
-			os.Exit(ExitUsage)
+			return ExitUsage
 		default:
-			os.Exit(ExitGeneral)
+			return ExitGeneral
 		}
 	}
+	return ExitSuccess
 }
 
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
